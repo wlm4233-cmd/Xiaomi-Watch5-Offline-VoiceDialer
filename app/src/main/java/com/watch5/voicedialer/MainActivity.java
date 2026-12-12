@@ -1,0 +1,664 @@
+package com.watch5.voicedialer;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Process;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.telecom.PhoneAccountHandle;
+import android.telecom.TelecomManager;
+import android.text.TextUtils;
+import android.util.Log;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.TextView;
+
+import com.k2fsa.sherpa.onnx.FeatureConfig;
+import com.k2fsa.sherpa.onnx.OfflineModelConfig;
+import com.k2fsa.sherpa.onnx.OfflineParaformerModelConfig;
+import com.k2fsa.sherpa.onnx.OfflineRecognizer;
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig;
+import com.k2fsa.sherpa.onnx.OfflineStream;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public class MainActivity extends Activity {
+
+    private static final String TAG = "Watch5VoiceDialer";
+    private static final int SAMPLE_RATE = 16000;
+    private static final int REQ_PERMISSIONS = 1001;
+
+    // Process-wide cached recognizer & contacts (zero background daemon; OS frees automatically when needed)
+    private static final Object INIT_LOCK = new Object();
+    private static volatile OfflineRecognizer sCachedRecognizer;
+    private static volatile List<DialCommandParser.ContactEntry> sCachedContacts = Collections.emptyList();
+    private static volatile String sInitError = null;
+    private static volatile CountDownLatch sInitLatch = null;
+    private static volatile boolean sInitStarted = false;
+
+    private TextView tvStatus;
+    private TextView tvTranscript;
+    private TextView tvTarget;
+    private Button btnAction;
+    private Button btnCancel;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService bgExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean isRecording = new AtomicBoolean(false);
+    private final AtomicBoolean isDestroyed = new AtomicBoolean(false);
+
+    private AudioRecord audioRecord;
+    private Thread recordThread;
+    private DialCommandParser.ParseResult pendingTarget;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setContentView(R.layout.activity_main);
+
+        tvStatus = findViewById(R.id.tvStatus);
+        tvTranscript = findViewById(R.id.tvTranscript);
+        tvTarget = findViewById(R.id.tvTarget);
+        btnAction = findViewById(R.id.btnAction);
+        btnCancel = findViewById(R.id.btnCancel);
+
+        btnAction.setOnClickListener(v -> {
+            if (pendingTarget != null && !pendingTarget.blockedEmergency) {
+                executeCallNow(pendingTarget.phoneNumber);
+            } else if (isRecording.get()) {
+                isRecording.set(false);
+            } else {
+                startListening();
+            }
+        });
+
+        btnCancel.setOnClickListener(v -> startListening());
+
+        if (hasAllPermissions()) {
+            // Instant-listen: kick off model loading in background AND start mic recording immediately!
+            ensureEngineLoadingAsync(getApplicationContext());
+            startListening();
+        } else {
+            requestMissingPermissions();
+        }
+    }
+
+    private boolean hasAllPermissions() {
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestMissingPermissions() {
+        List<String> needed = new ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECORD_AUDIO);
+        }
+        if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.CALL_PHONE);
+        }
+        if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.READ_PHONE_STATE);
+        }
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.READ_CONTACTS);
+        }
+        if (!needed.isEmpty()) {
+            tvStatus.setText("请授予录音/拨号/通讯录权限");
+            requestPermissions(needed.toArray(new String[0]), REQ_PERMISSIONS);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_PERMISSIONS) {
+            if (hasAllPermissions()) {
+                ensureEngineLoadingAsync(getApplicationContext());
+                startListening();
+            } else {
+                tvStatus.setText("缺少必要权限");
+                tvTranscript.setText("需要录音、拨号与通讯录权限");
+                btnAction.setText("重试");
+                btnAction.setOnClickListener(v -> requestMissingPermissions());
+            }
+        }
+    }
+
+    private static void ensureEngineLoadingAsync(final Context appCtx) {
+        synchronized (INIT_LOCK) {
+            if (sCachedRecognizer != null) {
+                // Refresh contacts quickly in background if needed
+                return;
+            }
+            if (sInitStarted && sInitLatch != null) {
+                return;
+            }
+            sInitStarted = true;
+            sInitError = null;
+            final CountDownLatch latch = new CountDownLatch(1);
+            sInitLatch = latch;
+
+            Thread initThread = new Thread(() -> {
+                long t0 = System.currentTimeMillis();
+                try {
+                    // 1. Copy model files once to internal storage so ONNX Runtime can load directly from file
+                    File modelDir = new File(appCtx.getFilesDir(), "paraformer_v1");
+                    if (!modelDir.exists()) {
+                        modelDir.mkdirs();
+                    }
+                    File modelFile = ensureAssetCopied(appCtx, "model/model.int8.onnx",
+                            new File(modelDir, "model.int8.onnx"), 10_000_000L);
+                    File tokensFile = ensureAssetCopied(appCtx, "model/tokens.txt",
+                            new File(modelDir, "tokens.txt"), 1_000L);
+                    long tCopy = System.currentTimeMillis() - t0;
+
+                    // 2. Load contacts on a separate parallel thread so it adds 0ms to model load!
+                    Thread contactsThread = new Thread(() -> {
+                        long tc0 = System.currentTimeMillis();
+                        sCachedContacts = DialCommandParser.loadContacts(appCtx);
+                        Log.i(TAG, "Contacts loaded in parallel: " + (System.currentTimeMillis() - tc0)
+                                + "ms, count=" + sCachedContacts.size());
+                    }, "ContactsInitThread");
+                    contactsThread.start();
+
+                    // 3. Load Paraformer directly from filesystem path (AssetManager = null)
+                    long tModel0 = System.currentTimeMillis();
+                    OfflineParaformerModelConfig paraformer = new OfflineParaformerModelConfig();
+                    paraformer.setModel(modelFile.getAbsolutePath());
+
+                    OfflineModelConfig modelConfig = new OfflineModelConfig();
+                    modelConfig.setParaformer(paraformer);
+                    modelConfig.setTokens(tokensFile.getAbsolutePath());
+                    modelConfig.setNumThreads(4);
+                    modelConfig.setProvider("cpu");
+                    modelConfig.setDebug(false);
+
+                    FeatureConfig featConfig = new FeatureConfig();
+                    featConfig.setSampleRate(SAMPLE_RATE);
+                    featConfig.setFeatureDim(80);
+
+                    OfflineRecognizerConfig config = new OfflineRecognizerConfig();
+                    config.setFeatConfig(featConfig);
+                    config.setModelConfig(modelConfig);
+                    config.setDecodingMethod("greedy_search");
+
+                    sCachedRecognizer = new OfflineRecognizer(null, config);
+                    long tModel = System.currentTimeMillis() - tModel0;
+                    try {
+                        contactsThread.join(5000);
+                    } catch (InterruptedException ignored) {
+                    }
+                    long total = System.currentTimeMillis() - t0;
+                    Log.i(TAG, "Paraformer ready! total=" + total + "ms (copy=" + tCopy
+                            + "ms, modelLoad=" + tModel
+                            + "ms, contactsCount=" + sCachedContacts.size() + ")");
+                } catch (Throwable e) {
+                    Log.e(TAG, "Failed to init Paraformer from file", e);
+                    sInitError = String.valueOf(e.getMessage());
+                    synchronized (INIT_LOCK) {
+                        sInitStarted = false;
+                    }
+                } finally {
+                    latch.countDown();
+                }
+            }, "ParaformerInitThread");
+            initThread.start();
+        }
+    }
+
+    private static File ensureAssetCopied(Context ctx, String assetPath, File dst, long minExpectedBytes) throws IOException {
+        if (dst.exists() && dst.length() >= minExpectedBytes) {
+            return dst;
+        }
+        File tmp = new File(dst.getParentFile(), dst.getName() + ".tmp");
+        try (InputStream in = ctx.getAssets().open(assetPath);
+             FileOutputStream out = new FileOutputStream(tmp)) {
+            byte[] buf = new byte[262144]; // 256KB buffer
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            out.flush();
+        }
+        if (dst.exists()) {
+            dst.delete();
+        }
+        if (!tmp.renameTo(dst)) {
+            throw new IOException("Failed to rename " + tmp + " to " + dst);
+        }
+        return dst;
+    }
+
+    private void startListening() {
+        if (isDestroyed.get()) {
+            return;
+        }
+        stopRecordThread();
+
+        // Refresh contacts quietly if recognizer is already warm
+        if (sCachedRecognizer != null) {
+            bgExecutor.execute(() -> sCachedContacts = DialCommandParser.loadContacts(getApplicationContext()));
+        } else {
+            ensureEngineLoadingAsync(getApplicationContext());
+        }
+
+        pendingTarget = null;
+        tvStatus.setText("请直接说话...");
+        tvStatus.setTextColor(0xFF4ADE80);
+        tvTranscript.setText("念号码、短号或常用人名");
+        tvTarget.setText("");
+        tvTarget.setVisibility(View.GONE);
+        btnCancel.setVisibility(View.GONE);
+        btnAction.setText("念完了");
+        btnAction.setEnabled(true);
+
+        int minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+        );
+        int bufferSize = Math.max(minBuf * 4, SAMPLE_RATE * 2 * 4);
+
+        try {
+            audioRecord = new AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize
+            );
+        } catch (SecurityException e) {
+            tvStatus.setText("无录音权限");
+            return;
+        }
+
+        if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
+            tvStatus.setText("麦克风初始化失败");
+            return;
+        }
+
+        isRecording.set(true);
+        audioRecord.startRecording();
+        recordThread = new Thread(this::recordAndDecodeLoop, "ParaformerRecordThread");
+        recordThread.start();
+    }
+
+    private void recordAndDecodeLoop() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+        final int chunkSamples = 1600; // 100ms
+        short[] shortBuf = new short[chunkSamples];
+        List<short[]> recordedChunks = new ArrayList<>();
+        int totalSamples = 0;
+
+        boolean speechStarted = false;
+        int speechMs = 0;
+        int silentMs = 0;
+        int elapsedMs = 0;
+        double peakRms = 0;
+        double minRms = Double.MAX_VALUE;
+        int peakAbs = 0;
+
+        try {
+            while (isRecording.get() && !isDestroyed.get()) {
+                AudioRecord ar = audioRecord;
+                if (ar == null) {
+                    break;
+                }
+                int read = ar.read(shortBuf, 0, chunkSamples);
+                if (read <= 0) {
+                    continue;
+                }
+
+                short[] copy = new short[read];
+                System.arraycopy(shortBuf, 0, copy, 0, read);
+                recordedChunks.add(copy);
+                totalSamples += read;
+                int chunkMs = (read * 1000) / SAMPLE_RATE;
+                elapsedMs += chunkMs;
+
+                double sumSq = 0;
+                int chunkPeakAbs = 0;
+                for (int i = 0; i < read; i++) {
+                    int av = Math.abs((int) copy[i]);
+                    if (av > chunkPeakAbs) chunkPeakAbs = av;
+                    sumSq += (double) copy[i] * copy[i];
+                }
+                double rms = Math.sqrt(sumSq / read);
+
+                // Watch 5 hardware mic AGC settles during first 700ms (causes a ramp even in silence).
+                // Hysteresis (dual-threshold) VAD solves both problems at once:
+                //   - High START threshold (rms >= 55 && chunkPeakAbs >= 140) -> pure silence NEVER false-triggers
+                //   - Low KEEP-ALIVE threshold (rms >= 20) once started -> slow/quiet 11-digit numbers NEVER cut off!
+                if (elapsedMs > 700) {
+                    if (chunkPeakAbs > peakAbs) peakAbs = chunkPeakAbs;
+                    if (rms > peakRms) peakRms = rms;
+                    if (rms > 0 && rms < minRms) minRms = rms;
+
+                    double baseFloor = (minRms < Double.MAX_VALUE) ? Math.min(minRms, 16.0) : 8.0;
+                    double startThresh = Math.max(baseFloor * 3.5, 55.0);
+                    double keepAliveThresh = Math.max(baseFloor * 1.8, 20.0);
+
+                    if (!speechStarted) {
+                        if (rms >= startThresh && chunkPeakAbs >= 140) {
+                            speechMs += chunkMs;
+                            if (speechMs >= 100) {
+                                speechStarted = true;
+                                mainHandler.post(() -> {
+                                    tvStatus.setText("正在收音...");
+                                    tvStatus.setTextColor(0xFF4ADE80);
+                                });
+                            }
+                            silentMs = 0;
+                        }
+                    } else {
+                        if (rms >= keepAliveThresh) {
+                            speechMs += chunkMs;
+                            silentMs = 0;
+                        } else {
+                            silentMs += chunkMs;
+                        }
+                    }
+                }
+
+                if (elapsedMs % 300 < 100) {
+                    final String secStr = String.format(Locale.US, "已录音 %.1f 秒", elapsedMs / 1000.0f);
+                    mainHandler.post(() -> tvTranscript.setText(secStr));
+                }
+
+                // Uniform 1.8s trailing silence: never cuts off mid-11-digit number, still snappy for short codes
+                if (speechStarted && silentMs >= 1800) {
+                    break;
+                }
+                if (!speechStarted && elapsedMs >= 5500) {
+                    break;
+                }
+                if (elapsedMs >= 14000) {
+                    break;
+                }
+            }
+        } catch (Throwable e) {
+            Log.e(TAG, "record error", e);
+        } finally {
+            isRecording.set(false);
+            releaseAudioRecord();
+        }
+
+        Log.i(TAG, "Recorded " + elapsedMs + "ms, speechStarted=" + speechStarted
+                + ", speechMs=" + speechMs + ", peakRms=" + Math.round(peakRms)
+                + ", minRms=" + Math.round(minRms) + ", peakAbs=" + peakAbs);
+
+        // Post-700ms hysteresis gate: pure silence never triggers speechStarted
+        if (isDestroyed.get() || totalSamples < SAMPLE_RATE / 4 || !speechStarted
+                || speechMs < 100 || peakRms < 55.0 || peakAbs < 140) {
+            mainHandler.post(() -> onRecognitionComplete(""));
+            return;
+        }
+
+        mainHandler.post(() -> {
+            tvStatus.setText("正在识别...");
+            tvStatus.setTextColor(0xFF38BDF8);
+            btnAction.setEnabled(false);
+        });
+
+        // Wait for background model load if cold-start is still finishing
+        if (sCachedRecognizer == null) {
+            CountDownLatch latch = sInitLatch;
+            if (latch != null) {
+                try {
+                    latch.await(25, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+            }
+        }
+
+        OfflineRecognizer rec = sCachedRecognizer;
+        if (rec == null || isDestroyed.get()) {
+            final String err = sInitError != null ? sInitError : "模型未就绪";
+            mainHandler.post(() -> {
+                btnAction.setEnabled(true);
+                tvStatus.setText("模型加载失败");
+                tvTranscript.setText(err);
+                btnAction.setText("重说");
+            });
+            return;
+        }
+
+        // Normalize real speech cleanly (max 25x)
+        float gain = 1.0f;
+        if (peakAbs >= 70 && peakAbs < 12000) {
+            gain = Math.min(25.0f, 14000.0f / peakAbs);
+        }
+        int pad = SAMPLE_RATE / 5;
+        float[] samples = new float[pad + totalSamples + pad];
+        int offset = pad;
+        for (short[] chunk : recordedChunks) {
+            for (short s : chunk) {
+                float v = (s / 32768.0f) * gain;
+                if (v > 1.0f) v = 1.0f;
+                else if (v < -1.0f) v = -1.0f;
+                samples[offset++] = v;
+            }
+        }
+
+        long t0 = System.currentTimeMillis();
+        OfflineStream stream = rec.createStream();
+        try {
+            stream.acceptWaveform(samples, SAMPLE_RATE);
+            rec.decode(stream);
+            String text = rec.getResult(stream).getText();
+            long decodeMs = System.currentTimeMillis() - t0;
+            Log.i(TAG, "Paraformer decoded in " + decodeMs + "ms: text=" + text
+                    + ", digits=" + DialCommandParser.extractAllDigits(text));
+            mainHandler.post(() -> {
+                btnAction.setEnabled(true);
+                onRecognitionComplete(text);
+            });
+        } catch (Throwable e) {
+            Log.e(TAG, "Paraformer decode error", e);
+            mainHandler.post(() -> {
+                btnAction.setEnabled(true);
+                onRecognitionComplete("");
+            });
+        } finally {
+            stream.release();
+        }
+    }
+
+    private void onRecognitionComplete(String text) {
+        if (isDestroyed.get()) {
+            return;
+        }
+        if (TextUtils.isEmpty(text)) {
+            tvStatus.setText("未听到号码");
+            tvStatus.setTextColor(0xFFFBBF24);
+            tvTranscript.setText("点击下方重说");
+            btnAction.setText("重说");
+            btnCancel.setVisibility(View.GONE);
+            return;
+        }
+
+        tvTranscript.setText(text);
+        DialCommandParser.ParseResult parsed = DialCommandParser.parse(text, sCachedContacts);
+        if (parsed == null) {
+            tvStatus.setText("未匹配号码或短号");
+            tvStatus.setTextColor(0xFFFBBF24);
+            btnAction.setText("重说");
+            btnCancel.setVisibility(View.GONE);
+            return;
+        }
+
+        if (parsed.blockedEmergency) {
+            tvStatus.setText("已拦截紧急号码");
+            tvStatus.setTextColor(0xFFF87171);
+            tvTarget.setText(parsed.phoneNumber);
+            tvTarget.setVisibility(View.VISIBLE);
+            btnAction.setText("重说");
+            btnCancel.setVisibility(View.GONE);
+            return;
+        }
+
+        pendingTarget = parsed;
+        String displayLabel = TextUtils.isEmpty(parsed.displayName)
+                ? DialCommandParser.formatPhone(parsed.phoneNumber)
+                : parsed.displayName + "\n" + DialCommandParser.formatPhone(parsed.phoneNumber);
+        tvTarget.setText(displayLabel);
+        tvTarget.setVisibility(View.VISIBLE);
+        vibrateShort();
+
+        // Auto-dial immediately for 11-digit mobile numbers and frequent contacts (11/22/33/66/77/88/99);
+        // other contacts and hotlines require manual tap on "拨打"
+        if (parsed.autoDial) {
+            executeCallNow(parsed.phoneNumber);
+            return;
+        }
+
+        tvStatus.setText("匹配成功，点拨打");
+        tvStatus.setTextColor(0xFF38BDF8);
+        btnAction.setText("拨打");
+        btnCancel.setText("重说");
+        btnCancel.setVisibility(View.VISIBLE);
+    }
+
+    private PhoneAccountHandle pickAutoPhoneAccount() {
+        try {
+            TelecomManager tm = (TelecomManager) getSystemService(Context.TELECOM_SERVICE);
+            if (tm == null) {
+                return null;
+            }
+            List<PhoneAccountHandle> accounts = tm.getCallCapablePhoneAccounts();
+            PhoneAccountHandle btHandle = null;
+            PhoneAccountHandle esimHandle = null;
+            if (accounts != null) {
+                for (PhoneAccountHandle handle : accounts) {
+                    if (handle == null || handle.getComponentName() == null) continue;
+                    String pkg = handle.getComponentName().getPackageName();
+                    if ("com.android.bluetooth".equals(pkg)) {
+                        btHandle = handle;
+                    } else if ("com.android.phone".equals(pkg)) {
+                        esimHandle = handle;
+                    }
+                }
+            }
+            // Auto route: Bluetooth HFP when connected, otherwise watch eSIM
+            return btHandle != null ? btHandle : esimHandle;
+        } catch (SecurityException e) {
+            Log.w(TAG, "Cannot query PhoneAccounts", e);
+        }
+        return null;
+    }
+
+    private void executeCallNow(String phoneNumber) {
+        pendingTarget = null;
+        Uri uri = Uri.parse("tel:" + Uri.encode(phoneNumber));
+        PhoneAccountHandle chosen = pickAutoPhoneAccount();
+        boolean isBt = chosen != null && chosen.getComponentName() != null
+                && "com.android.bluetooth".equals(chosen.getComponentName().getPackageName());
+        tvStatus.setText(isBt ? "正在蓝牙呼叫..." : "正在 eSIM 呼叫...");
+
+        try {
+            TelecomManager tm = (TelecomManager) getSystemService(Context.TELECOM_SERVICE);
+            if (tm != null && chosen != null) {
+                Bundle extras = new Bundle();
+                extras.putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, chosen);
+                Log.i(TAG, "Auto-routing call via " + (isBt ? "Bluetooth" : "eSIM") + " handle=" + chosen);
+                tm.placeCall(uri, extras);
+                finish();
+                return;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "placeCall fallback to ACTION_CALL", e);
+        }
+
+        try {
+            Intent intent = new Intent(Intent.ACTION_CALL, uri);
+            if (chosen != null) {
+                intent.putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, chosen);
+            }
+            startActivity(intent);
+            finish();
+        } catch (Exception e) {
+            tvStatus.setText("拨号失败");
+            tvTranscript.setText(String.valueOf(e.getMessage()));
+            btnAction.setText("重说");
+            btnCancel.setVisibility(View.GONE);
+        }
+    }
+
+    private void stopRecordThread() {
+        isRecording.set(false);
+        releaseAudioRecord();
+        if (recordThread != null) {
+            try {
+                recordThread.join(400);
+            } catch (InterruptedException ignored) {
+            }
+            recordThread = null;
+        }
+    }
+
+    private synchronized void releaseAudioRecord() {
+        if (audioRecord != null) {
+            try {
+                if (audioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    audioRecord.stop();
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                audioRecord.release();
+            } catch (Exception ignored) {
+            }
+            audioRecord = null;
+        }
+    }
+
+    private void vibrateShort() {
+        try {
+            Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (v != null && v.hasVibrator()) {
+                v.vibrate(VibrationEffect.createOneShot(30, VibrationEffect.DEFAULT_AMPLITUDE));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        stopRecordThread();
+    }
+
+    @Override
+    protected void onDestroy() {
+        isDestroyed.set(true);
+        stopRecordThread();
+        bgExecutor.shutdownNow();
+        super.onDestroy();
+    }
+}

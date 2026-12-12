@@ -1,0 +1,13 @@
+# Build outputs & local environment
+build-tools-env/
+downloads/
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+
+# Large third-party binaries (fetched via download_assets.ps1)
+app/libs/sherpa-onnx.aar
+app/src/main/assets/model/
