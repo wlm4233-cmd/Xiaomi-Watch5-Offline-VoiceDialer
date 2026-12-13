@@ -1,7 +1,29 @@
-# 小米 Watch 5 离线语音拨号（免 Root / 零联网 / 蓝牙与 eSIM 自动切换）
+# 小米 Watch 5 离线语音拨号（免 Root / 零联网 / 1.5 秒极速冷启动 / 蓝牙与 eSIM 自动切换）
 
 > **⚠️ 适用设备声明**  
 > 本项目**仅在小米 Watch 5 国行 eSIM 版**（型号 `M2505W1`，代号 `grasslte`，HyperOS 3 `OS3.0.202.0.VOFAECNXM`，32 位 `armeabi-v7a` 系统）上完成实机深度调优与实测通过。**其他型号手表未测试**，不保证兼容。
+
+---
+
+## v2.0.0 重大升级说明（为什么强烈建议升级？）
+
+上一版（`v1.2.0`）使用的是 `sherpa-onnx`（ONNX Runtime）+ 78 MB Paraformer 模型，虽然识别准，但在 Watch 5 的 32 位 CPU 上**彻底冷启动（划掉后台或隔几天再用）加载模型需要 `16.5 秒`**，念完号码后还要干等十几秒，非常影响体验。
+
+**`v2.0.0` 彻底重构了底层推理引擎与通讯录缓存机制**：
+- 推理引擎从 ONNX Runtime 更换为 **[VoxNexus-sherpa-mnn](https://github.com/VoxNexusAI/VoxNexus-sherpa-mnn)（基于阿里 MNN 3.6.2，Apache-2.0）**，通过 POSIX `mmap` 直接映射 `.mnn` 模型，彻底跳过 ONNX 的重型图优化；
+- 模型升级为全上下文离线中文模型 **[VoxNexus-ASR-zh-28M-v1](https://huggingface.co/voxnexusai/VoxNexus-ASR-zh-28M-v1)（`mnn-offline/`）**，开启官方中文防吞字参数（`modified_beam_search` + `blank_penalty=0.6`）；
+- 新增**通讯录拼音本地缓存**（`contacts_cache_v1.tsv`），冷启动读取通讯录从 `6.06 秒` 降到 **`0.068 秒`**，不再和语音模型抢 CPU。
+
+### 真机彻底冷启动（`am force-stop`）实测对比
+
+| 对比项 | 上一版 `v1.2.0` (ONNX + Paraformer) | 新版 **`v2.0.0` (MNN 3.6.2 + VoxNexus-28M)** | 提升 |
+| :--- | :---: | :---: | :---: |
+| 点开界面直接说话 | `1.04 秒` | **`0.93 秒`** | 秒开 |
+| **彻底冷启动模型就绪** | **`16.50 秒`（加载太慢）** | **`1.52 秒`（3 轮实测均值）** | **快近 11 倍（砍掉 15 秒！）** |
+| 通讯录加载（95 条） | `6.06 秒` | **`0.068 秒`** | 快近 90 倍 |
+| 运行内存占用（PSS） | `153 MB` | **`99.7 MB`** | 减少 35% |
+| 安装包体积 | `115 MB` | **`39.8 MB`** | 缩小近 3 倍 |
+| 纯静音防误触 | 0 误触发 | **0 误触发** | 保持 |
 
 ---
 
@@ -11,15 +33,15 @@
 - 手表端 `MiWearDialer` 与 `MiWearContacts` 仅向 `MiWearAICR` 注册了“打开应用 / 关闭应用”两个无参数动作，未实现拨号接口；
 - 手表端超级小爱未声明 `CALL_PHONE` / `READ_CONTACTS` 权限，且云端直接拦截手表客户端的拨号请求。
 
-因此本项目利用 Watch 5 底层为标准 Android 14（SDK 34）的特性，基于开源离线语音框架 **[k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)** 与阿里达摩院 **Paraformer-zh-small（纯普通话 int8 整句模型）**，打造了一款专为小米 Watch 5 圆形小屏定制的**纯离线语音拨号工具**。
+因此本项目基于开源端侧语音推理框架，打造了一款专为小米 Watch 5 圆形小屏定制的**纯离线语音拨号工具**。
 
 ---
 
 ## 核心特性
 
-- **免 Root / 零联网 / 纯免费**：不申请 `INTERNET` 权限，所有语音识别与通讯录匹配均 100% 在手表本地完成，不上传任何语音或联系人信息，无需付费 API。
-- **平常完全不耗电**：无后台常驻服务、无唤醒锁、无定时任务。退出后系统自动冻结进程（实测 ZRAM 缓存仅占约 `24 MB` 物理内存，CPU 占用 0%）。
-- **1 秒冷启动开口即说**：采用“点开即录音 + 后台文件路径直读加载模型 + 独立线程加载通讯录”并行架构，哪怕隔几天彻底冷启动，点开约 **1 秒**即亮绿灯开始收音；热启动 **< 0.3 秒**秒开，整句解码约 **0.7~0.8 秒**。
+- **免 Root / 零联网 / 零隐私上传**：不申请 `INTERNET` 权限，所有语音识别与通讯录匹配均 100% 在手表本地完成。
+- **平常完全不耗电**：无后台常驻服务、无唤醒锁、无定时任务。退出后系统自动冻结进程，CPU 占用 0%。
+- **1.5 秒极速冷启动**：哪怕隔几天或手动划掉后台彻底冷启动，点开 `0.93 秒` 亮绿灯开始收音，刚念出前两个字时后台模型（`1.52 秒`）就已经完全就绪，彻底告别干等。
 - **蓝牙 / eSIM 智能自动路由**：
   - 手表连着手机蓝牙通话（HFP）时 → 自动走蓝牙呼叫；
   - 断开手机蓝牙独立外出时 → 自动走手表 **eSIM** 呼叫。
@@ -34,11 +56,11 @@
 
 ## 直接安装使用（Releases 预编译 APK）
 
-1. 在本仓库右侧 **[Releases](../../releases)** 下载编译好的 `Watch5-VoiceDialer-v1.2.0-armeabi-v7a.apk`。
+1. 在本仓库右侧 **[Releases](../../releases)** 下载最新的 **`Watch5-VoiceDialer-v2.0.0-armeabi-v7a.apk`**（仅 39.8 MB，推荐）。
 2. 在手表打开 **设置 → 开发者选项 → 无线调试**，电脑通过无线 ADB 连接并安装：
    ```bash
    adb connect <手表IP>:<端口>
-   adb install -r Watch5-VoiceDialer-v1.2.0-armeabi-v7a.apk
+   adb install -r Watch5-VoiceDialer-v2.0.0-armeabi-v7a.apk
    ```
 3. 授予必要权限（或首次在手表打开时手动点允许）：
    ```bash
@@ -75,22 +97,24 @@
 
 ## 从源码自行编译
 
-仓库本身不含大型第三方二进制文件，编译前运行一键拉取脚本下载开源库与模型：
+仓库本身不含大型第三方二进制与模型权重，自行编译步骤：
 
-```powershell
-# 1. 下载 sherpa-onnx-1.13.8.aar 与 Paraformer-zh-small int8 中文模型
-.\download_assets.ps1
-
-# 2. 使用 JDK 17 + Android SDK 34 + Gradle 8.7 编译
-gradle :app:assembleDebug
-```
+1. 从 [VoxNexus-sherpa-mnn Releases (v0.1.1)](https://github.com/VoxNexusAI/VoxNexus-sherpa-mnn/releases) 下载 `VoxNexus-sherpa-mnn-v0.1.1-android-armeabi-v7a.tar.gz`，将其中的 `lib/libMNN.so` 与 `lib/libsherpa-mnn-c-api.so` 放入 `app/src/main/jniLibs/armeabi-v7a/`；
+2. 前往 Hugging Face [voxnexusai/VoxNexus-ASR-zh-28M-v1](https://huggingface.co/voxnexusai/VoxNexus-ASR-zh-28M-v1) 同意协议后，下载 `mnn-offline/` 下的 `encoder.mnn`、`decoder.mnn`、`joiner.mnn`、`tokens.txt`（以及协议文件 `LICENSE`、`NOTICE`）放入 `app/src/main/assets/model/`；
+3. 使用 JDK 17 + Android SDK 34 + Gradle 8.7 执行编译：
+   ```powershell
+   gradle :app:assembleDebug
+   ```
 
 编译产物位于 `app/build/outputs/apk/debug/app-debug.apk`。
 
 ---
 
-## 开源致谢
+## 开源协议与合规声明（Licenses & Attribution）
 
-- [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（Apache-2.0）
-- 阿里达摩院 FunASR `Paraformer-zh-small` 开源中文语音识别模型
-- [pinyin4j](https://github.com/belerweb/pinyin4j)（用于联系人纯本地普通话拼音匹配）
+- **本项目应用源码**：基于 **[MIT License](LICENSE)** 开源。
+- **底层推理引擎**：**[VoxNexus-sherpa-mnn](https://github.com/VoxNexusAI/VoxNexus-sherpa-mnn)**（基于阿里巴巴 **[MNN 3.6.2](https://github.com/alibaba/MNN)** 与 **[k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)**），遵循 **Apache License 2.0**（详见 [LICENSES/VOXNEXUS-SHERPA-MNN-LICENSE.txt](LICENSES/VOXNEXUS-SHERPA-MNN-LICENSE.txt) 与 [LICENSES/VOXNEXUS-SHERPA-MNN-NOTICE.txt](LICENSES/VOXNEXUS-SHERPA-MNN-NOTICE.txt)）。
+- **预编译 APK 内置语音模型**：**[VoxNexus-ASR-zh-28M-v1](https://huggingface.co/voxnexusai/VoxNexus-ASR-zh-28M-v1)**（**Powered by VoxNexus**），遵循 **[VoxNexus ASR Community License 1.0](LICENSES/VOXNEXUS-ASR-COMMUNITY-LICENSE-1.0.md)**，并已原样随模型附带官方 **[NOTICE](LICENSES/VOXNEXUS-MODEL-NOTICE.txt)** 文件（同步内置于 APK `assets/model/` 目录中）。
+  - **个人 / 学术 / 非商用与终端用户**：免费使用，**无需注册**（详见协议第 3.4 条）。
+  - **商业实体提示（协议第 3 条 & 第 4.1(c) 条）**：如果您是商业实体并计划将本模型或包含本模型的产物用于任何商业用途，根据 VoxNexus ASR Community License 1.0 第 3 条要求，您必须在首次商用前前往 [https://voxnexus.ai/community-license/register](https://voxnexus.ai/community-license/register)（或通过 Hugging Face 模型仓库表单）完成免费商用登记，并在相关产品/文档中按第 4.2 条标注 `Powered by VoxNexus`。
+- **中文拼音匹配库**：[pinyin4j](https://github.com/belerweb/pinyin4j)（用于联系人纯本地普通话拼音匹配）。

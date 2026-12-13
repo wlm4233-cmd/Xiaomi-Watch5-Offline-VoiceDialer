@@ -24,12 +24,8 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.TextView;
 
-import com.k2fsa.sherpa.onnx.FeatureConfig;
-import com.k2fsa.sherpa.onnx.OfflineModelConfig;
-import com.k2fsa.sherpa.onnx.OfflineParaformerModelConfig;
-import com.k2fsa.sherpa.onnx.OfflineRecognizer;
-import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig;
-import com.k2fsa.sherpa.onnx.OfflineStream;
+import com.sun.jna.Pointer;
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -51,9 +47,15 @@ public class MainActivity extends Activity {
     private static final int SAMPLE_RATE = 16000;
     private static final int REQ_PERMISSIONS = 1001;
 
-    // Process-wide cached recognizer & contacts (zero background daemon; OS frees automatically when needed)
+    // Process-wide cached VoxNexus-MNN recognizer & contacts (zero background daemon)
     private static final Object INIT_LOCK = new Object();
-    private static volatile OfflineRecognizer sCachedRecognizer;
+    private static final ExecutorService sMnnExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "MnnEngineThread");
+        t.setDaemon(true);
+        return t;
+    });
+    private static volatile SherpaMnnLib sMnnLib;
+    private static volatile Pointer sCachedRecognizer;
     private static volatile List<DialCommandParser.ContactEntry> sCachedContacts = Collections.emptyList();
     private static volatile String sInitError = null;
     private static volatile CountDownLatch sInitLatch = null;
@@ -153,7 +155,6 @@ public class MainActivity extends Activity {
     private static void ensureEngineLoadingAsync(final Context appCtx) {
         synchronized (INIT_LOCK) {
             if (sCachedRecognizer != null) {
-                // Refresh contacts quickly in background if needed
                 return;
             }
             if (sInitStarted && sInitLatch != null) {
@@ -164,62 +165,79 @@ public class MainActivity extends Activity {
             final CountDownLatch latch = new CountDownLatch(1);
             sInitLatch = latch;
 
-            Thread initThread = new Thread(() -> {
+            sMnnExecutor.execute(() -> {
                 long t0 = System.currentTimeMillis();
                 try {
-                    // 1. Copy model files once to internal storage so ONNX Runtime can load directly from file
-                    File modelDir = new File(appCtx.getFilesDir(), "paraformer_v1");
+                    // 0. Instant local contacts cache (~50ms) so zero CPU is stolen from MNN model load!
+                    List<DialCommandParser.ContactEntry> cached = DialCommandParser.loadContactsFromCache(appCtx);
+                    if (!cached.isEmpty()) {
+                        sCachedContacts = cached;
+                    }
+                    long tCache = System.currentTimeMillis() - t0;
+
+                    // 1. Clean legacy dirs & copy VoxNexus 28M offline MNN model once to internal storage
+                    deleteDirQuietly(new File(appCtx.getFilesDir(), "paraformer_v1"));
+                    deleteDirQuietly(new File(appCtx.getFilesDir(), "paraformer_mnn_v1"));
+                    deleteDirQuietly(new File(appCtx.getFilesDir(), "zipformer2_mnn_v1"));
+                    deleteDirQuietly(new File(appCtx.getFilesDir(), "zipformer_ctc_v1"));
+                    deleteDirQuietly(new File(appCtx.getFilesDir(), "vosk_cn_v1"));
+                    File modelDir = new File(appCtx.getFilesDir(), "voxnexus_zh_28m_offline_v1");
                     if (!modelDir.exists()) {
                         modelDir.mkdirs();
                     }
-                    File modelFile = ensureAssetCopied(appCtx, "model/model.int8.onnx",
-                            new File(modelDir, "model.int8.onnx"), 10_000_000L);
+                    File encFile = ensureAssetCopied(appCtx, "model/encoder.mnn",
+                            new File(modelDir, "encoder.mnn"), 10_000_000L);
+                    File decFile = ensureAssetCopied(appCtx, "model/decoder.mnn",
+                            new File(modelDir, "decoder.mnn"), 1_000_000L);
+                    File joiFile = ensureAssetCopied(appCtx, "model/joiner.mnn",
+                            new File(modelDir, "joiner.mnn"), 500_000L);
                     File tokensFile = ensureAssetCopied(appCtx, "model/tokens.txt",
                             new File(modelDir, "tokens.txt"), 1_000L);
-                    long tCopy = System.currentTimeMillis() - t0;
+                    long tCopy = System.currentTimeMillis() - t0 - tCache;
 
-                    // 2. Load contacts on a separate parallel thread so it adds 0ms to model load!
-                    Thread contactsThread = new Thread(() -> {
-                        long tc0 = System.currentTimeMillis();
-                        sCachedContacts = DialCommandParser.loadContacts(appCtx);
-                        Log.i(TAG, "Contacts loaded in parallel: " + (System.currentTimeMillis() - tc0)
-                                + "ms, count=" + sCachedContacts.size());
-                    }, "ContactsInitThread");
-                    contactsThread.start();
-
-                    // 3. Load Paraformer directly from filesystem path (AssetManager = null)
+                    // 2. Load VoxNexus-ASR-zh-28M-v1 full-context OfflineTransducer via VoxNexus-sherpa-mnn!
                     long tModel0 = System.currentTimeMillis();
-                    OfflineParaformerModelConfig paraformer = new OfflineParaformerModelConfig();
-                    paraformer.setModel(modelFile.getAbsolutePath());
+                    SherpaMnnLib lib = SherpaMnnLib.load();
+                    SherpaMnnLib.OfflineRecognizerConfig config = new SherpaMnnLib.OfflineRecognizerConfig();
+                    config.feat_config.sample_rate = SAMPLE_RATE;
+                    config.feat_config.feature_dim = 80;
+                    config.model_config.transducer.encoder = encFile.getAbsolutePath();
+                    config.model_config.transducer.decoder = decFile.getAbsolutePath();
+                    config.model_config.transducer.joiner = joiFile.getAbsolutePath();
+                    config.model_config.tokens = tokensFile.getAbsolutePath();
+                    config.model_config.num_threads = 4;
+                    config.model_config.debug = 0;
+                    config.model_config.provider = "cpu";
+                    config.model_config.model_type = "";
+                    config.decoding_method = "modified_beam_search";
+                    config.max_active_paths = 4;
+                    config.blank_penalty = 0.6f;
 
-                    OfflineModelConfig modelConfig = new OfflineModelConfig();
-                    modelConfig.setParaformer(paraformer);
-                    modelConfig.setTokens(tokensFile.getAbsolutePath());
-                    modelConfig.setNumThreads(4);
-                    modelConfig.setProvider("cpu");
-                    modelConfig.setDebug(false);
-
-                    FeatureConfig featConfig = new FeatureConfig();
-                    featConfig.setSampleRate(SAMPLE_RATE);
-                    featConfig.setFeatureDim(80);
-
-                    OfflineRecognizerConfig config = new OfflineRecognizerConfig();
-                    config.setFeatConfig(featConfig);
-                    config.setModelConfig(modelConfig);
-                    config.setDecodingMethod("greedy_search");
-
-                    sCachedRecognizer = new OfflineRecognizer(null, config);
-                    long tModel = System.currentTimeMillis() - tModel0;
-                    try {
-                        contactsThread.join(5000);
-                    } catch (InterruptedException ignored) {
+                    Pointer rec = lib.SherpaMnnCreateOfflineRecognizer(config);
+                    if (rec == null || Pointer.nativeValue(rec) == 0L) {
+                        throw new RuntimeException("SherpaMnnCreateOfflineRecognizer returned null");
                     }
+                    sMnnLib = lib;
+                    sCachedRecognizer = rec;
+                    long tModel = System.currentTimeMillis() - tModel0;
                     long total = System.currentTimeMillis() - t0;
-                    Log.i(TAG, "Paraformer ready! total=" + total + "ms (copy=" + tCopy
-                            + "ms, modelLoad=" + tModel
-                            + "ms, contactsCount=" + sCachedContacts.size() + ")");
+                    Log.i(TAG, "VoxNexus-28M-Offline ready! total=" + total + "ms (cache=" + tCache
+                            + "ms, copy=" + tCopy + "ms, modelLoad=" + tModel
+                            + "ms, cachedContacts=" + sCachedContacts.size() + ")");
+
+                    // 3. Refresh contacts from ContactsContract AFTER model is ready (no CPU contention!)
+                    new Thread(() -> {
+                        long tc0 = System.currentTimeMillis();
+                        List<DialCommandParser.ContactEntry> fresh = DialCommandParser.loadContacts(appCtx);
+                        if (!fresh.isEmpty()) {
+                            sCachedContacts = fresh;
+                            DialCommandParser.saveContactsToCache(appCtx, fresh);
+                        }
+                        Log.i(TAG, "Contacts refreshed post-init: " + (System.currentTimeMillis() - tc0)
+                                + "ms, count=" + fresh.size());
+                    }, "ContactsRefreshThread").start();
                 } catch (Throwable e) {
-                    Log.e(TAG, "Failed to init Paraformer from file", e);
+                    Log.e(TAG, "Failed to init VoxNexus-28M-Offline", e);
                     sInitError = String.valueOf(e.getMessage());
                     synchronized (INIT_LOCK) {
                         sInitStarted = false;
@@ -227,8 +245,7 @@ public class MainActivity extends Activity {
                 } finally {
                     latch.countDown();
                 }
-            }, "ParaformerInitThread");
-            initThread.start();
+            });
         }
     }
 
@@ -255,6 +272,21 @@ public class MainActivity extends Activity {
         return dst;
     }
 
+    private static void deleteDirQuietly(File dir) {
+        if (dir == null || !dir.exists()) return;
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f.isDirectory()) {
+                    deleteDirQuietly(f);
+                } else {
+                    f.delete();
+                }
+            }
+        }
+        dir.delete();
+    }
+
     private void startListening() {
         if (isDestroyed.get()) {
             return;
@@ -263,7 +295,13 @@ public class MainActivity extends Activity {
 
         // Refresh contacts quietly if recognizer is already warm
         if (sCachedRecognizer != null) {
-            bgExecutor.execute(() -> sCachedContacts = DialCommandParser.loadContacts(getApplicationContext()));
+            bgExecutor.execute(() -> {
+                List<DialCommandParser.ContactEntry> fresh = DialCommandParser.loadContacts(getApplicationContext());
+                if (!fresh.isEmpty()) {
+                    sCachedContacts = fresh;
+                    DialCommandParser.saveContactsToCache(getApplicationContext(), fresh);
+                }
+            });
         } else {
             ensureEngineLoadingAsync(getApplicationContext());
         }
@@ -437,25 +475,13 @@ public class MainActivity extends Activity {
             }
         }
 
-        OfflineRecognizer rec = sCachedRecognizer;
-        if (rec == null || isDestroyed.get()) {
-            final String err = sInitError != null ? sInitError : "模型未就绪";
-            mainHandler.post(() -> {
-                btnAction.setEnabled(true);
-                tvStatus.setText("模型加载失败");
-                tvTranscript.setText(err);
-                btnAction.setText("重说");
-            });
-            return;
-        }
-
         // Normalize real speech cleanly (max 25x)
         float gain = 1.0f;
         if (peakAbs >= 70 && peakAbs < 12000) {
             gain = Math.min(25.0f, 14000.0f / peakAbs);
         }
         int pad = SAMPLE_RATE / 5;
-        float[] samples = new float[pad + totalSamples + pad];
+        final float[] samples = new float[pad + totalSamples + pad];
         int offset = pad;
         for (short[] chunk : recordedChunks) {
             for (short s : chunk) {
@@ -466,28 +492,58 @@ public class MainActivity extends Activity {
             }
         }
 
-        long t0 = System.currentTimeMillis();
-        OfflineStream stream = rec.createStream();
-        try {
-            stream.acceptWaveform(samples, SAMPLE_RATE);
-            rec.decode(stream);
-            String text = rec.getResult(stream).getText();
-            long decodeMs = System.currentTimeMillis() - t0;
-            Log.i(TAG, "Paraformer decoded in " + decodeMs + "ms: text=" + text
-                    + ", digits=" + DialCommandParser.extractAllDigits(text));
-            mainHandler.post(() -> {
-                btnAction.setEnabled(true);
-                onRecognitionComplete(text);
-            });
-        } catch (Throwable e) {
-            Log.e(TAG, "Paraformer decode error", e);
-            mainHandler.post(() -> {
-                btnAction.setEnabled(true);
-                onRecognitionComplete("");
-            });
-        } finally {
-            stream.release();
-        }
+        // Dispatch decode onto the SAME dedicated MnnEngineThread that created the MNN Module!
+        sMnnExecutor.execute(() -> {
+            if (isDestroyed.get()) {
+                return;
+            }
+            SherpaMnnLib lib = sMnnLib;
+            Pointer rec = sCachedRecognizer;
+            if (lib == null || rec == null) {
+                final String err = sInitError != null ? sInitError : "模型未就绪";
+                mainHandler.post(() -> {
+                    btnAction.setEnabled(true);
+                    tvStatus.setText("模型加载失败");
+                    tvTranscript.setText(err);
+                    btnAction.setText("重说");
+                });
+                return;
+            }
+            long t0 = System.currentTimeMillis();
+            Pointer stream = null;
+            Pointer jsonPtr = null;
+            try {
+                stream = lib.SherpaMnnCreateOfflineStream(rec);
+                if (stream == null || Pointer.nativeValue(stream) == 0L) {
+                    throw new RuntimeException("SherpaMnnCreateOfflineStream returned null");
+                }
+                lib.SherpaMnnAcceptWaveformOffline(stream, SAMPLE_RATE, samples, samples.length);
+                lib.SherpaMnnDecodeOfflineStream(rec, stream);
+                jsonPtr = lib.SherpaMnnGetOfflineStreamResultAsJson(stream);
+                String json = (jsonPtr != null) ? jsonPtr.getString(0, "UTF-8") : "{}";
+                String text = new JSONObject(json).optString("text", "");
+                long decodeMs = System.currentTimeMillis() - t0;
+                Log.i(TAG, "VoxNexus-28M-Offline decoded in " + decodeMs + "ms: text=" + text
+                        + ", digits=" + DialCommandParser.extractAllDigits(text));
+                mainHandler.post(() -> {
+                    btnAction.setEnabled(true);
+                    onRecognitionComplete(text);
+                });
+            } catch (Throwable e) {
+                Log.e(TAG, "VoxNexus-28M-Offline decode error", e);
+                mainHandler.post(() -> {
+                    btnAction.setEnabled(true);
+                    onRecognitionComplete("");
+                });
+            } finally {
+                if (jsonPtr != null) {
+                    lib.SherpaMnnDestroyOfflineStreamResultJson(jsonPtr);
+                }
+                if (stream != null) {
+                    lib.SherpaMnnDestroyOfflineStream(stream);
+                }
+            }
+        });
     }
 
     private void onRecognitionComplete(String text) {

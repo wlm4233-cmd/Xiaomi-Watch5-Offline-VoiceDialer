@@ -11,6 +11,14 @@ import net.sourceforge.pinyin4j.format.HanyuPinyinOutputFormat;
 import net.sourceforge.pinyin4j.format.HanyuPinyinToneType;
 import net.sourceforge.pinyin4j.format.HanyuPinyinVCharType;
 
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -139,6 +147,64 @@ public final class DialCommandParser {
         } catch (Exception ignored) {
         }
         return list;
+    }
+
+    private static final String CONTACTS_CACHE_FILE = "contacts_cache_v1.tsv";
+
+    public static List<ContactEntry> loadContactsFromCache(Context context) {
+        List<ContactEntry> list = new ArrayList<>();
+        File f = new File(context.getFilesDir(), CONTACTS_CACHE_FILE);
+        if (!f.exists() || f.length() == 0) {
+            return list;
+        }
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String[] parts = line.split("\t", -1);
+                if (parts.length == 6) {
+                    list.add(new ContactEntry(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return list;
+    }
+
+    public static void saveContactsToCache(Context context, List<ContactEntry> contacts) {
+        if (contacts == null) {
+            return;
+        }
+        File dst = new File(context.getFilesDir(), CONTACTS_CACHE_FILE);
+        File tmp = new File(context.getFilesDir(), CONTACTS_CACHE_FILE + ".tmp");
+        try (BufferedWriter bw = new BufferedWriter(
+                new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8))) {
+            for (ContactEntry c : contacts) {
+                bw.write(sanitizeTab(c.displayName));
+                bw.write('\t');
+                bw.write(sanitizeTab(c.shortCodePrefix));
+                bw.write('\t');
+                bw.write(sanitizeTab(c.pureName));
+                bw.write('\t');
+                bw.write(sanitizeTab(c.purePinyin));
+                bw.write('\t');
+                bw.write(sanitizeTab(c.fuzzyPinyin));
+                bw.write('\t');
+                bw.write(sanitizeTab(c.phoneNumber));
+                bw.newLine();
+            }
+            bw.flush();
+            if (dst.exists()) {
+                dst.delete();
+            }
+            tmp.renameTo(dst);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String sanitizeTab(String s) {
+        if (s == null) return "";
+        return s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
     }
 
     public static String extractAllDigits(String rawText) {

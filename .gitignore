@@ -8,6 +8,7 @@ local.properties
 *.iml
 .idea/
 
-# Large third-party binaries (fetched via download_assets.ps1)
+# Large third-party binaries (fetched via download_assets.ps1 / Hugging Face)
 app/libs/sherpa-onnx.aar
+app/src/main/jniLibs/
 app/src/main/assets/model/
