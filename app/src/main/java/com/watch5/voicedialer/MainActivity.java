@@ -61,6 +61,9 @@ public class MainActivity extends Activity {
     private static volatile CountDownLatch sInitLatch = null;
     private static volatile boolean sInitStarted = false;
 
+    private WatchRingView watchRing;
+    private View centerBlock;
+    private TextView tvRouteBadge;
     private TextView tvStatus;
     private TextView tvTranscript;
     private TextView tvTarget;
@@ -82,11 +85,19 @@ public class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setContentView(R.layout.activity_main);
 
+        watchRing = findViewById(R.id.watchRing);
+        centerBlock = findViewById(R.id.centerBlock);
+        tvRouteBadge = findViewById(R.id.tvRouteBadge);
         tvStatus = findViewById(R.id.tvStatus);
         tvTranscript = findViewById(R.id.tvTranscript);
         tvTarget = findViewById(R.id.tvTarget);
         btnAction = findViewById(R.id.btnAction);
         btnCancel = findViewById(R.id.btnCancel);
+
+        // Smooth fade-in on open
+        centerBlock.setAlpha(0f);
+        centerBlock.setTranslationY(10f);
+        centerBlock.animate().alpha(1f).translationY(0f).setDuration(300).start();
 
         btnAction.setOnClickListener(v -> {
             if (pendingTarget != null && !pendingTarget.blockedEmergency) {
@@ -307,8 +318,9 @@ public class MainActivity extends Activity {
         }
 
         pendingTarget = null;
-        tvStatus.setText("请直接说话...");
-        tvStatus.setTextColor(0xFF4ADE80);
+        watchRing.setMode(WatchRingView.Mode.LISTENING);
+        updateRouteBadge("收音中", true);
+        animateStatus("请直接说话", 0xFFFFFFFF);
         tvTranscript.setText("念号码、短号或常用人名");
         tvTarget.setText("");
         tvTarget.setVisibility(View.GONE);
@@ -389,6 +401,12 @@ public class MainActivity extends Activity {
                 }
                 double rms = Math.sqrt(sumSq / read);
 
+                // Feed normalized mic RMS into the aurora ring for organic voice-reactive glow
+                if (elapsedMs > 700) {
+                    final float voiceLevel = (float) Math.min(1.0, Math.max(0.0, (rms - 18.0) / 140.0));
+                    mainHandler.post(() -> watchRing.updateVoiceLevel(voiceLevel));
+                }
+
                 // Watch 5 hardware mic AGC settles during first 700ms (causes a ramp even in silence).
                 // Hysteresis (dual-threshold) VAD solves both problems at once:
                 //   - High START threshold (rms >= 55 && chunkPeakAbs >= 140) -> pure silence NEVER false-triggers
@@ -407,10 +425,7 @@ public class MainActivity extends Activity {
                             speechMs += chunkMs;
                             if (speechMs >= 100) {
                                 speechStarted = true;
-                                mainHandler.post(() -> {
-                                    tvStatus.setText("正在收音...");
-                                    tvStatus.setTextColor(0xFF4ADE80);
-                                });
+                                mainHandler.post(() -> animateStatus("正在收音...", 0xFF7DD3FC));
                             }
                             silentMs = 0;
                         }
@@ -425,18 +440,18 @@ public class MainActivity extends Activity {
                 }
 
                 if (elapsedMs % 300 < 100) {
-                    final String secStr = String.format(Locale.US, "已录音 %.1f 秒", elapsedMs / 1000.0f);
+                    final String secStr = String.format(Locale.US, "已录音 %.1f / 6.0 秒", elapsedMs / 1000.0f);
                     mainHandler.post(() -> tvTranscript.setText(secStr));
                 }
 
-                // Uniform 1.8s trailing silence: never cuts off mid-11-digit number, still snappy for short codes
+                // 1.8s trailing silence + 6.0s hard cap so background noise never drags recording to 14s
                 if (speechStarted && silentMs >= 1800) {
                     break;
                 }
                 if (!speechStarted && elapsedMs >= 5500) {
                     break;
                 }
-                if (elapsedMs >= 14000) {
+                if (elapsedMs >= 6000) {
                     break;
                 }
             }
@@ -459,9 +474,12 @@ public class MainActivity extends Activity {
         }
 
         mainHandler.post(() -> {
-            tvStatus.setText("正在识别...");
-            tvStatus.setTextColor(0xFF38BDF8);
+            watchRing.setMode(WatchRingView.Mode.DECODING);
+            updateRouteBadge("识别中", false);
+            animateStatus("正在识别...", 0xFFFFFFFF);
+            btnAction.setText("请稍候");
             btnAction.setEnabled(false);
+            btnAction.setAlpha(0.82f);
         });
 
         // Wait for background model load if cold-start is still finishing
@@ -527,12 +545,14 @@ public class MainActivity extends Activity {
                         + ", digits=" + DialCommandParser.extractAllDigits(text));
                 mainHandler.post(() -> {
                     btnAction.setEnabled(true);
+                    btnAction.setAlpha(1.0f);
                     onRecognitionComplete(text);
                 });
             } catch (Throwable e) {
                 Log.e(TAG, "VoxNexus-28M-Offline decode error", e);
                 mainHandler.post(() -> {
                     btnAction.setEnabled(true);
+                    btnAction.setAlpha(1.0f);
                     onRecognitionComplete("");
                 });
             } finally {
@@ -551,8 +571,9 @@ public class MainActivity extends Activity {
             return;
         }
         if (TextUtils.isEmpty(text)) {
-            tvStatus.setText("未听到号码");
-            tvStatus.setTextColor(0xFFFBBF24);
+            watchRing.setMode(WatchRingView.Mode.WARN);
+            updateRouteBadge("待重试", true);
+            animateStatus("未听到号码", 0xFFF1F5F9);
             tvTranscript.setText("点击下方重说");
             btnAction.setText("重说");
             btnCancel.setVisibility(View.GONE);
@@ -562,16 +583,18 @@ public class MainActivity extends Activity {
         tvTranscript.setText(text);
         DialCommandParser.ParseResult parsed = DialCommandParser.parse(text, sCachedContacts);
         if (parsed == null) {
-            tvStatus.setText("未匹配号码或短号");
-            tvStatus.setTextColor(0xFFFBBF24);
+            watchRing.setMode(WatchRingView.Mode.WARN);
+            updateRouteBadge("未匹配", true);
+            animateStatus("未匹配号码", 0xFFF1F5F9);
             btnAction.setText("重说");
             btnCancel.setVisibility(View.GONE);
             return;
         }
 
         if (parsed.blockedEmergency) {
-            tvStatus.setText("已拦截紧急号码");
-            tvStatus.setTextColor(0xFFF87171);
+            watchRing.setMode(WatchRingView.Mode.ERROR);
+            updateRouteBadge("已拦截", false);
+            animateStatus("已拦截紧急号码", 0xFFF87171);
             tvTarget.setText(parsed.phoneNumber);
             tvTarget.setVisibility(View.VISIBLE);
             btnAction.setText("重说");
@@ -584,21 +607,48 @@ public class MainActivity extends Activity {
                 ? DialCommandParser.formatPhone(parsed.phoneNumber)
                 : parsed.displayName + "\n" + DialCommandParser.formatPhone(parsed.phoneNumber);
         tvTarget.setText(displayLabel);
+        tvTarget.setAlpha(0f);
         tvTarget.setVisibility(View.VISIBLE);
+        tvTarget.animate().alpha(1f).setDuration(220).start();
         vibrateShort();
 
         // Auto-dial immediately for 11-digit mobile numbers and frequent contacts (11/22/33/66/77/88/99);
         // other contacts and hotlines require manual tap on "拨打"
         if (parsed.autoDial) {
+            watchRing.setMode(WatchRingView.Mode.SUCCESS);
             executeCallNow(parsed.phoneNumber);
             return;
         }
 
-        tvStatus.setText("匹配成功，点拨打");
-        tvStatus.setTextColor(0xFF38BDF8);
+        watchRing.setMode(WatchRingView.Mode.SUCCESS);
+        updateRouteBadge("确认拨打", false);
+        animateStatus("匹配成功", 0xFF38BDF8);
         btnAction.setText("拨打");
         btnCancel.setText("重说");
         btnCancel.setVisibility(View.VISIBLE);
+    }
+
+    private void animateStatus(String text, int color) {
+        if (tvStatus == null) return;
+        if (text.equals(String.valueOf(tvStatus.getText()))) {
+            tvStatus.setTextColor(color);
+            return;
+        }
+        tvStatus.animate().cancel();
+        tvStatus.setAlpha(0.35f);
+        tvStatus.setText(text);
+        tvStatus.setTextColor(color);
+        tvStatus.animate().alpha(1f).setDuration(220).start();
+    }
+
+    private void updateRouteBadge(String stateLabel, boolean blueTint) {
+        if (tvRouteBadge == null) return;
+        PhoneAccountHandle chosen = pickAutoPhoneAccount();
+        boolean isBt = chosen != null && chosen.getComponentName() != null
+                && "com.android.bluetooth".equals(chosen.getComponentName().getPackageName());
+        String route = isBt ? "蓝牙" : "eSIM";
+        tvRouteBadge.setText("● " + route + " · " + stateLabel);
+        tvRouteBadge.setTextColor(blueTint ? 0xFF7DD3FC : 0xFFE0F2FE);
     }
 
     private PhoneAccountHandle pickAutoPhoneAccount() {
