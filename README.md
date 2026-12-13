@@ -4,7 +4,7 @@
 > 本项目**仅在小米 Watch 5 国行 eSIM 版**（型号 `M2505W1`，代号 `grasslte`，HyperOS 3 `OS3.0.202.0.VOFAECNXM`，32 位 `armeabi-v7a` 系统）上完成实机深度调优与实测通过。**其他型号手表未测试**，不保证兼容。
 
 <p align="center">
-  <img src="docs/watch5-ui-preview.png" alt="小米 Watch 5 实机表盘界面预览" width="240" />
+  <img src="docs/watch5-ui-rainbow.png" alt="小米 Watch 5 实机彩虹极光表盘界面预览" width="240" />
 </p>
 
 ---
