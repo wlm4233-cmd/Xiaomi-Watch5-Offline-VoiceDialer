@@ -68,6 +68,77 @@ public final class DialCommandParser {
         }
     }
 
+    public static final class NavIntent {
+        public final String destination;
+        public final String mode;      // "riding", "walking", "driving"
+        public final String modeLabel; // "骑行", "步行", "开车"
+
+        public NavIntent(String destination, String mode, String modeLabel) {
+            this.destination = destination;
+            this.mode = mode;
+            this.modeLabel = modeLabel;
+        }
+    }
+
+    private static final String[] WALK_TRIGGERS = {
+            "步行导航去", "步行导航到", "步行导航", "步行去", "步行到",
+            "走路导航去", "走路导航到", "走路去", "走路到", "走去"
+    };
+    private static final String[] DRIVE_TRIGGERS = {
+            "开车导航去", "开车导航到", "开车导航", "开车去", "开车到",
+            "驾车导航去", "驾车导航到", "驾车导航", "驾车去", "驾车到"
+    };
+    private static final String[] RIDE_TRIGGERS = {
+            "骑行导航去", "骑行导航到", "骑行导航", "骑行去", "骑行到",
+            "骑车导航去", "骑车导航到", "骑车导航", "骑车去", "骑车到",
+            "导航去", "导航到", "导航", "带我去"
+    };
+
+    public static NavIntent parseNavigation(String rawText) {
+        if (TextUtils.isEmpty(rawText)) {
+            return null;
+        }
+        String s = rawText.replaceAll("[\\s，。！？、,.!?~～\\-]", "");
+        for (String lead : new String[]{"请帮我", "帮我", "我要", "我想", "小爱同学", "小爱", "给我", "请"}) {
+            if (s.startsWith(lead)) {
+                s = s.substring(lead.length());
+            }
+        }
+        for (String t : WALK_TRIGGERS) {
+            int idx = s.indexOf(t);
+            if (idx >= 0) {
+                String dest = cleanNavDest(s.substring(idx + t.length()));
+                if (dest.length() >= 2) return new NavIntent(dest, "walking", "步行");
+            }
+        }
+        for (String t : DRIVE_TRIGGERS) {
+            int idx = s.indexOf(t);
+            if (idx >= 0) {
+                String dest = cleanNavDest(s.substring(idx + t.length()));
+                if (dest.length() >= 2) return new NavIntent(dest, "driving", "开车");
+            }
+        }
+        for (String t : RIDE_TRIGGERS) {
+            int idx = s.indexOf(t);
+            if (idx >= 0) {
+                String dest = cleanNavDest(s.substring(idx + t.length()));
+                if (dest.length() >= 2) return new NavIntent(dest, "riding", "骑行");
+            }
+        }
+        return null;
+    }
+
+    private static String cleanNavDest(String dest) {
+        if (dest == null) return "";
+        String d = dest.trim();
+        for (String lead : new String[]{"去", "到", "往", "一下"}) {
+            if (d.startsWith(lead) && d.length() > lead.length() + 1) {
+                d = d.substring(lead.length());
+            }
+        }
+        return d.trim();
+    }
+
     private static final Pattern LEADING_DIGITS = Pattern.compile("^(\\d{2,6})\\s*(.*)$");
 
     private static final Set<String> EMERGENCY_NUMBERS = new HashSet<>(Arrays.asList(

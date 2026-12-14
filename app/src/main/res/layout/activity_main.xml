@@ -74,6 +74,23 @@
                 android:textSize="16sp"
                 android:textStyle="bold"
                 android:visibility="gone" />
+
+            <!-- Scrollable POI candidate picker for voice navigation -->
+            <ScrollView
+                android:id="@+id/navListScroll"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:layout_marginTop="4dp"
+                android:scrollbars="none"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/navListContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+            </ScrollView>
         </LinearLayout>
 
         <!-- Compact centered pill action buttons -->

@@ -22,6 +22,8 @@ import android.util.Log;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.sun.jna.Pointer;
@@ -67,6 +69,8 @@ public class MainActivity extends Activity {
     private TextView tvStatus;
     private TextView tvTranscript;
     private TextView tvTarget;
+    private ScrollView navListScroll;
+    private LinearLayout navListContainer;
     private Button btnAction;
     private Button btnCancel;
 
@@ -91,6 +95,8 @@ public class MainActivity extends Activity {
         tvStatus = findViewById(R.id.tvStatus);
         tvTranscript = findViewById(R.id.tvTranscript);
         tvTarget = findViewById(R.id.tvTarget);
+        navListScroll = findViewById(R.id.navListScroll);
+        navListContainer = findViewById(R.id.navListContainer);
         btnAction = findViewById(R.id.btnAction);
         btnCancel = findViewById(R.id.btnCancel);
 
@@ -321,12 +327,16 @@ public class MainActivity extends Activity {
         watchRing.setMode(WatchRingView.Mode.LISTENING);
         updateRouteBadge("收音中", true);
         animateStatus("请直接说话", 0xFFFFFFFF);
-        tvTranscript.setText("念号码、短号或常用人名");
+        tvTranscript.setVisibility(View.VISIBLE);
+        tvTranscript.setText("念号码、人名或“导航去...”");
         tvTarget.setText("");
         tvTarget.setVisibility(View.GONE);
+        navListScroll.setVisibility(View.GONE);
+        navListContainer.removeAllViews();
         btnCancel.setVisibility(View.GONE);
         btnAction.setText("念完了");
         btnAction.setEnabled(true);
+        btnAction.setAlpha(1.0f);
 
         int minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE,
@@ -581,6 +591,14 @@ public class MainActivity extends Activity {
         }
 
         tvTranscript.setText(text);
+
+        // 0. Check navigation voice commands first ("骑行导航去..." / "步行导航去..." / "开车导航去..." / "导航去...")
+        DialCommandParser.NavIntent nav = DialCommandParser.parseNavigation(text);
+        if (nav != null) {
+            handleNavigationCommand(nav);
+            return;
+        }
+
         DialCommandParser.ParseResult parsed = DialCommandParser.parse(text, sCachedContacts);
         if (parsed == null) {
             watchRing.setMode(WatchRingView.Mode.WARN);
@@ -628,8 +646,113 @@ public class MainActivity extends Activity {
         btnCancel.setVisibility(View.VISIBLE);
     }
 
+    private void handleNavigationCommand(DialCommandParser.NavIntent nav) {
+        watchRing.setMode(WatchRingView.Mode.DECODING);
+        tvRouteBadge.setText("● 百度" + nav.modeLabel + " · 搜索中");
+        tvRouteBadge.setTextColor(0xFFE0F2FE);
+        animateStatus("搜索目的地...", 0xFFFFFFFF);
+        tvTranscript.setVisibility(View.VISIBLE);
+        tvTranscript.setText(nav.destination);
+        tvTarget.setVisibility(View.GONE);
+        navListScroll.setVisibility(View.GONE);
+        navListContainer.removeAllViews();
+        btnAction.setText("请稍候");
+        btnAction.setEnabled(false);
+        btnAction.setAlpha(0.82f);
+        btnCancel.setVisibility(View.GONE);
+
+        bgExecutor.execute(() -> {
+            BaiduNavHelper.SearchOutcome outcome = BaiduNavHelper.searchDestination(getApplicationContext(), nav.destination);
+            mainHandler.post(() -> {
+                if (isDestroyed.get()) return;
+                btnAction.setEnabled(true);
+                btnAction.setAlpha(1.0f);
+                if (outcome.candidates == null || outcome.candidates.isEmpty()) {
+                    watchRing.setMode(WatchRingView.Mode.WARN);
+                    tvRouteBadge.setText("● 百度" + nav.modeLabel + " · 未找到");
+                    tvRouteBadge.setTextColor(0xFF7DD3FC);
+                    animateStatus(outcome.errorMessage != null ? outcome.errorMessage : "未找到地点", 0xFFF1F5F9);
+                    btnAction.setText("重说");
+                    return;
+                }
+                showNavCandidates(nav, outcome.candidates);
+            });
+        });
+    }
+
+    private void showNavCandidates(DialCommandParser.NavIntent nav, List<BaiduNavHelper.PoiCandidate> candidates) {
+        watchRing.setMode(WatchRingView.Mode.SUCCESS);
+        tvRouteBadge.setText("● " + nav.modeLabel + "导航 · 点选目的地");
+        tvRouteBadge.setTextColor(0xFFE0F2FE);
+        tvStatus.setVisibility(View.GONE);
+        tvTranscript.setVisibility(View.GONE);
+        tvTarget.setVisibility(View.GONE);
+
+        navListContainer.removeAllViews();
+        float d = getResources().getDisplayMetrics().density;
+        int padH = Math.round(10 * d);
+        int padV = Math.round(6 * d);
+        int gap = Math.round(5 * d);
+
+        for (BaiduNavHelper.PoiCandidate poi : candidates) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackgroundResource(R.drawable.bg_poi_item);
+            card.setPadding(padH, padV, padH, padV);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            lp.bottomMargin = gap;
+            card.setLayoutParams(lp);
+
+            TextView tvName = new TextView(this);
+            tvName.setText(poi.name);
+            tvName.setTextColor(0xFFFFFFFF);
+            tvName.setTextSize(13f);
+            tvName.setMaxLines(1);
+            tvName.setEllipsize(TextUtils.TruncateAt.END);
+            card.addView(tvName);
+
+            String dist = poi.formatDistance();
+            String meta = !TextUtils.isEmpty(dist) && !TextUtils.isEmpty(poi.address)
+                    ? dist + " · " + poi.address
+                    : (!TextUtils.isEmpty(dist) ? dist : poi.address);
+            if (!TextUtils.isEmpty(meta)) {
+                TextView tvMeta = new TextView(this);
+                tvMeta.setText(meta);
+                tvMeta.setTextColor(0xFF94A3B8);
+                tvMeta.setTextSize(10.5f);
+                tvMeta.setMaxLines(1);
+                tvMeta.setEllipsize(TextUtils.TruncateAt.END);
+                card.addView(tvMeta);
+            }
+
+            card.setOnClickListener(v -> {
+                vibrateShort();
+                boolean ok = BaiduNavHelper.launchBaiduWatchNav(MainActivity.this, poi, nav.mode);
+                if (ok) {
+                    finish();
+                } else {
+                    tvStatus.setVisibility(View.VISIBLE);
+                    animateStatus("未安装百度地图", 0xFFF87171);
+                }
+            });
+            navListContainer.addView(card);
+        }
+
+        navListScroll.setAlpha(0f);
+        navListScroll.setVisibility(View.VISIBLE);
+        navListScroll.animate().alpha(1f).setDuration(220).start();
+        vibrateShort();
+
+        btnAction.setText("重说");
+        btnCancel.setVisibility(View.GONE);
+    }
+
     private void animateStatus(String text, int color) {
         if (tvStatus == null) return;
+        tvStatus.setVisibility(View.VISIBLE);
         if (text.equals(String.valueOf(tvStatus.getText()))) {
             tvStatus.setTextColor(color);
             return;
