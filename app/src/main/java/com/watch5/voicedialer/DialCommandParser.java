@@ -58,6 +58,7 @@ public final class DialCommandParser {
         public final String displayName;
         public final String phoneNumber;
         public final boolean blockedEmergency;
+        public Map<String,String> options;
         public final boolean autoDial;
 
         public ParseResult(String displayName, String phoneNumber, boolean blockedEmergency, boolean autoDial) {
@@ -333,47 +334,26 @@ public final class DialCommandParser {
             return new ParseResult(null, digits, false, true);
         }
 
-        // 2. Direct Chinese name exact match (frequent contacts with shortCodePrefix auto-dial; others manual confirm)
-        if (!TextUtils.isEmpty(cleaned) && contacts != null) {
-            for (ContactEntry c : contacts) {
-                if (c.displayName.equals(cleaned) || c.pureName.equals(cleaned)) {
-                    return checkEmergency(c.displayName, c.phoneNumber, !c.shortCodePrefix.isEmpty());
+        if (contacts != null && !cleaned.isEmpty()) {
+            NameMatcher match = new NameMatcher(cleaned);
+            for (ContactEntry c:contacts) if(!EMERGENCY_NUMBERS.contains(c.phoneNumber)) match.add(c.displayName,c.phoneNumber);
+            if(match.hits.isEmpty() && cleaned.matches("[0-9零〇一幺二两三四五六七八九]{2,6}")) {
+                match = new NameMatcher(digits);
+                for(ContactEntry c:contacts) {
+                    if(EMERGENCY_NUMBERS.contains(c.phoneNumber)) continue;
+                    match.add(c.displayName,c.phoneNumber);
+                    if(c.phoneNumber.equals(digits)) match.add(digits,c.phoneNumber);
                 }
             }
-        }
-
-        // 3. Short number (2~6 digits) -> match frequent contact short-code prefix (11/22/33/66/77/88/99) -> instant auto-dial!
-        if (digits.length() >= 2 && digits.length() <= 6 && contacts != null) {
-            for (ContactEntry c : contacts) {
-                if (!c.shortCodePrefix.isEmpty() && c.shortCodePrefix.equals(digits)) {
-                    return checkEmergency(c.displayName, c.phoneNumber, true);
-                }
+            if(match.hits.size()>1) {
+                ParseResult r=new ParseResult("", "", false, false);
+                r.options=match.hits;
+                return r;
             }
-            for (ContactEntry c : contacts) {
-                if (c.phoneNumber.equals(digits)) {
-                    return checkEmergency(c.displayName, c.phoneNumber, !c.shortCodePrefix.isEmpty());
-                }
-            }
-        }
-
-        // 4. Mandarin Pinyin contact name match (frequent contacts auto-dial; others manual confirm)
-        if (!TextUtils.isEmpty(cleaned) && contacts != null) {
-            if (cleaned.length() >= 2) {
-                for (ContactEntry c : contacts) {
-                    if (c.pureName.length() >= 2 && (cleaned.contains(c.pureName) || c.pureName.contains(cleaned))) {
-                        return checkEmergency(c.displayName, c.phoneNumber, !c.shortCodePrefix.isEmpty());
-                    }
-                }
-            }
-            String candPy = toPinyin(cleaned);
-            String candFuzzy = normalizeFuzzy(candPy);
-            if (candPy.length() >= 4) {
-                for (ContactEntry c : contacts) {
-                    if (c.purePinyin.isEmpty()) continue;
-                    if (c.purePinyin.equals(candPy) || c.fuzzyPinyin.equals(candFuzzy)) {
-                        return checkEmergency(c.displayName, c.phoneNumber, !c.shortCodePrefix.isEmpty());
-                    }
-                }
+            if(match.hits.size()==1) {
+                Map.Entry<String,String> e=match.hits.entrySet().iterator().next();
+                boolean instant=match.best==2 || (match.best<2 && LEADING_DIGITS.matcher(e.getValue()).matches());
+                return checkEmergency(e.getValue(),e.getKey(),instant);
             }
         }
 

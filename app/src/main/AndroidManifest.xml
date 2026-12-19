@@ -4,7 +4,7 @@
     <uses-feature android:name="android.hardware.type.watch" android:required="false" />
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
-    <!-- Voice ASR & dialing stay 100% offline; INTERNET used ONLY for optional Baidu POI lookup on "导航去..." -->
+    <!-- Voice ASR & dialing stay 100% offline; Network used by Baidu POI and pinned home controls -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
@@ -16,9 +16,16 @@
         <package android:name="com.baidu.BaiduMap.watch" />
     </queries>
 
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
     <application
         android:allowBackup="false"
-        android:icon="@drawable/ic_launcher"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="语音拨号"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 

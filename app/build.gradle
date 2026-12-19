@@ -10,8 +10,8 @@ android {
         applicationId "com.watch5.voicedialer"
         minSdk 30
         targetSdk 34
-        versionCode 7
-        versionName "2.2.0"
+        versionCode 8
+        versionName "2.3.0"
 
         ndk {
             abiFilters "armeabi-v7a"
@@ -41,6 +41,7 @@ android {
 }
 
 dependencies {
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'net.java.dev.jna:jna:5.13.0@aar'
     implementation 'com.belerweb:pinyin4j:2.5.1'
 }

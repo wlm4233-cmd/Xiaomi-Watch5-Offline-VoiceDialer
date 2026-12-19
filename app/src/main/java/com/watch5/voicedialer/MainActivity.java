@@ -328,7 +328,7 @@ public class MainActivity extends Activity {
         updateRouteBadge("收音中", true);
         animateStatus("请直接说话", 0xFFFFFFFF);
         tvTranscript.setVisibility(View.VISIBLE);
-        tvTranscript.setText("念号码、人名或“导航去...”");
+        tvTranscript.setText("拨号 · 导航 · 米家 · 应用");
         tvTarget.setText("");
         tvTarget.setVisibility(View.GONE);
         navListScroll.setVisibility(View.GONE);
@@ -450,18 +450,15 @@ public class MainActivity extends Activity {
                 }
 
                 if (elapsedMs % 300 < 100) {
-                    final String secStr = String.format(Locale.US, "已录音 %.1f / 6.0 秒", elapsedMs / 1000.0f);
+                    final String secStr = String.format(Locale.US, "已录音 %.1f / 4.5 秒", elapsedMs / 1000.0f);
                     mainHandler.post(() -> tvTranscript.setText(secStr));
                 }
 
-                // 1.8s trailing silence + 6.0s hard cap so background noise never drags recording to 14s
+                // 1.8s trailing silence + 4.5s hard cap so background noise never drags recording to 14s
                 if (speechStarted && silentMs >= 1800) {
                     break;
                 }
-                if (!speechStarted && elapsedMs >= 5500) {
-                    break;
-                }
-                if (elapsedMs >= 6000) {
+                if (elapsedMs >= 4500) {
                     break;
                 }
             }
@@ -551,8 +548,7 @@ public class MainActivity extends Activity {
                 String json = (jsonPtr != null) ? jsonPtr.getString(0, "UTF-8") : "{}";
                 String text = new JSONObject(json).optString("text", "");
                 long decodeMs = System.currentTimeMillis() - t0;
-                Log.i(TAG, "VoxNexus-28M-Offline decoded in " + decodeMs + "ms: text=" + text
-                        + ", digits=" + DialCommandParser.extractAllDigits(text));
+                Log.i(TAG, "VoxNexus-28M-Offline decoded in " + decodeMs + "ms");
                 mainHandler.post(() -> {
                     btnAction.setEnabled(true);
                     btnAction.setAlpha(1.0f);
@@ -575,6 +571,73 @@ public class MainActivity extends Activity {
             }
         });
     }
+
+    private HomeClient homeClient;
+    private boolean screenActive;
+    @Override protected void onStart(){
+        super.onStart();
+        screenActive=true;
+    }
+    private void watchMessage(String status,String detail,boolean ok){
+        pendingTarget=null;
+        watchRing.setMode(ok?WatchRingView.Mode.SUCCESS:WatchRingView.Mode.WARN);
+        updateRouteBadge("本机语音",true);
+        animateStatus(status,ok?0xFF52EECB:0xFFF1F5F9);
+        tvTranscript.setText(detail);
+        tvTarget.setVisibility(View.GONE);
+        btnCancel.setVisibility(View.GONE);
+        btnAction.setText("重说");
+        btnAction.setEnabled(true);
+    }
+    private void watchCommand(VoiceCommand cmd){
+        pendingTarget=null;
+        if(cmd.action.equals("retry")){
+            watchMessage("请再说一次","说清开关和设备名",false);
+            return;
+        }
+        if(cmd.action.equals("app")){
+            if(!AppLauncher.open(this,cmd.targets.get(0)))
+                watchMessage("未找到应用",cmd.targets.get(0),false);
+            else finish();
+            return;
+        }
+        if(cmd.targets.size()>1){
+            watchMessage("选择设备","未选择不会执行",false);
+            new android.app.AlertDialog.Builder(this).setTitle("选择设备")
+                .setItems(cmd.targets.toArray(new String[0]),(d,i)->homeRequest(cmd,cmd.targets.get(i)))
+                .setNegativeButton("取消",null).show();
+        }else if(cmd.targets.get(0).equals("所有灯")){
+            watchMessage("请确认","包括招牌灯和厅灯",false);
+            new android.app.AlertDialog.Builder(this).setTitle(cmd.action.equals("on")?"打开全部灯？":"关闭全部灯？")
+                .setPositiveButton("确认",(d,i)->homeRequest(cmd,"所有灯")).setNegativeButton("取消",null).show();
+        }else homeRequest(cmd,cmd.targets.get(0));
+    }
+    private void homeRequest(VoiceCommand cmd,String target){
+        if(!screenActive||isDestroyed.get()||homeClient!=null)return;
+        watchMessage("正在连接米家",target,true);
+        btnAction.setEnabled(false);
+        btnAction.setText("请稍候");
+        HomeClient client=new HomeClient();
+        homeClient=client;
+        bgExecutor.execute(()->{
+            String result;
+            boolean ok;
+            try{
+                result=client.control(getFilesDir(),target,cmd.action,cmd.temp);
+                ok=result.startsWith("已")||result.startsWith("开启：")||result.startsWith("未查到");
+            }catch(Exception e){result="未确认，请查询状态";ok=false;}
+            final String msg=result;
+            final boolean success=ok;
+            mainHandler.post(()->{
+                if(isDestroyed.get()||!screenActive||homeClient!=client)return;
+                homeClient=null;
+                watchMessage("米家 · "+target,msg,success);
+                if(msg.length()>18)
+                    new android.app.AlertDialog.Builder(this).setMessage(msg).setPositiveButton("知道了",null).show();
+            });
+        });
+    }
+
 
     private void onRecognitionComplete(String text) {
         if (isDestroyed.get()) {
@@ -599,6 +662,17 @@ public class MainActivity extends Activity {
             return;
         }
 
+        if (!screenActive) return;
+        VoiceCommand cmd = VoiceCommand.parse(text);
+        if(cmd!=null){
+            if(cmd.action.equals("retry") && AppLauncher.openExactLabel(this,text)){
+                finish();
+                return;
+            }
+            watchCommand(cmd);
+            return;
+        }
+
         DialCommandParser.ParseResult parsed = DialCommandParser.parse(text, sCachedContacts);
         if (parsed == null) {
             watchRing.setMode(WatchRingView.Mode.WARN);
@@ -606,6 +680,23 @@ public class MainActivity extends Activity {
             animateStatus("未匹配号码", 0xFFF1F5F9);
             btnAction.setText("重说");
             btnCancel.setVisibility(View.GONE);
+            return;
+        }
+
+        if (parsed.options!=null) {
+            pendingTarget=null;
+            btnAction.setText("重说");
+            btnCancel.setVisibility(View.GONE);
+            animateStatus("请选择联系人",0xFF38BDF8);
+            String[] numbers=parsed.options.keySet().toArray(new String[0]);
+            String[] labels=new String[numbers.length];
+            for(int i=0;i<numbers.length;i++) {
+                String n=numbers[i];
+                labels[i]=parsed.options.get(n)+" 尾号"+n.substring(Math.max(0,n.length()-4));
+            }
+            new android.app.AlertDialog.Builder(this).setTitle("点选拨打")
+                .setItems(labels,(dlg,k)->executeCallNow(numbers[k]))
+                .setNegativeButton("取消",null).show();
             return;
         }
 
@@ -879,6 +970,14 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        screenActive=false;
+        if(homeClient!=null){
+            homeClient.cancel();
+            homeClient=null;
+            btnAction.setEnabled(true);
+            btnAction.setText("重说");
+            tvTranscript.setText("请查询设备状态");
+        }
         super.onStop();
         stopRecordThread();
     }
